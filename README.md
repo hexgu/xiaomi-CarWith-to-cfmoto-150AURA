@@ -1,5 +1,16 @@
 # CarWithin for Android · 小米 CarWith → 春风 150AURA 6.2″
 
+> [!WARNING]
+> **不建议使用本仓库及相关产物。** 本项目仅用于代开发与研究用途，不是面向普通用户的发行版。
+> 作者本人没有小米手机，也没有春风 150AURA，无法进行实车验证，不会长期维护。
+>
+> 针对小米 CarWith 与春风 150AURA 协议的研究和逆向成果，会持续向上游
+> [xmz28/CarWithin](https://github.com/xmz28/CarWithin) 提交 PR。
+>
+> 日常使用建议改用：
+> - iOS：[xmz28/CarWithin](https://github.com/xmz28/CarWithin)
+> - Android：[yuppiesnotzhuhao/QITOU](https://github.com/yuppiesnotzhuhao/QITOU)
+
 这是从 [xmz28/CarWithin](https://github.com/xmz28/CarWithin) 分出的 **Android 专用分支**，只保留 Android 端，并针对
 **小米 14 的 CarWith → 春风 150AURA 6.2 英寸仪表**做单独优化与设计。iOS 端代码、构建脚本与文档已从本分支移除，
 上游仍保留完整的 iOS 版本。
@@ -27,7 +38,7 @@
 
 | 场景 | 状态 |
 | --- | --- |
-| 小米 14 + 春风 150AURA 6.2 寸 | 实车联调中。PXC 画布 1024×515、编码取偶 1024×514；蓝牙车把按键已有实机日志 |
+| 小米 14 + 春风 150AURA 6.2 寸 | 仅有测试用户的实机日志，作者未持有该设备。PXC 画布 1024×515、编码取偶 1024×514；蓝牙车把按键已有实机日志 |
 | 春风 5 寸 | 继承上游 PXC 支持 |
 | 九号、台铃、极核等其他仪表 | 保留上游配置，不是本分支的优化重点 |
 | OPPO PHB110 + Car+ 同机 CarLife | 上游已验证出画与触控 |
