@@ -1,0 +1,23 @@
+# Android / Gradle
+.gradle/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+.kotlin/
+.idea/
+*.iml
+*.jks
+*.keystore
+keystore.properties
+local.properties
+
+# Local-only research, caches and packaged artifacts
+/reference/
+/deliverables/
+/.gradle-home/
+/.dsh-tmp/
+analysis/
+
+# OS
+.DS_Store
