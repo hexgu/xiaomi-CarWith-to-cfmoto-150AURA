@@ -89,3 +89,59 @@
 - 直传直接使用 CarLife 的 H.264，若个别固件对 SPS/PPS 或 profile 挑剔，可先在诊断页关闭
   「高性能直传」再复测（后续可加开关）。
 - 长时间运行、锁屏/后台、热点直连与 P2P 直连仍需分别复测。
+
+## 1.8.2：按实车长日志重做转码链路（2026-12-02 夜）
+
+### 日志里到底发生了什么
+
+`CarWithin-diagnostics-20261202-223821.jsonl`（13 549 行，含 9 次 incident）覆盖 5 场会话：
+8462（失败）、c919（九号 5 寸）、c349（春风 6.2 寸 21 分钟）、1693 / 3742 / 687a（春风 6.2 寸，687a 19 分钟）。
+
+| 证据 | 数值 | 结论 |
+| --- | --- | --- |
+| `dash` 快照 `processCpuTicks` 差分 | 常驻 **108–130 %**（≈1.2 核） | 本进程一整核在跑视频 |
+| `FPS：来源 18–20 / 编码 19–20` | CarLife 画布写的是 30 fps | 读取链路只能吃到 20 fps |
+| `请求画布 1024x514@30` → `画布 1024x576@30` | CarWith 把高度取整成 16:9 | 直传永远对不上尺寸 |
+| `直传尺寸不匹配，回退解码转码：1024×576 → 1024×514` | 4 场会话全部命中 | 一直走 CPU 位图链路 |
+| `视频帧 #N … 加密=true`（VIDEO 8240，本地 TCP） | 手机在同一台机器上 | 读取慢 → TCP 回压 → CarWith 渲染/输入排队 |
+| `H264Decoder.queue` 里 `dequeueInputBuffer(8000)+dequeueInputBuffer(40000)` | 每帧最坏 48 ms | **这就是 20 fps 的天花板**：读取线程被解码器阻塞 |
+| `previous_exit / reason=low_memory`、`trim_memory` ×5 | 堆 256 MB | 每帧 2 张 1024×576 ARGB 位图 + int[] 的代价 |
+
+也就是说：卡顿不是「投屏协议慢」，而是**我们在手机本地抢了一整核，还替手机把读取速度锁在 20 fps**。
+点一下 1 秒、高德里 10 秒，是 CarWith（以及它里面跑的高德）在等被我们回压住的发送队列。
+导航位置晚一分钟同源：手机侧画面与输入都被拖住，地图上的定位于是落后（本应用全程不碰定位，
+见下）。
+
+### 改了什么
+
+1. **新增 `GpuVideoPipeline`（CFMOTO 转码主路径）**：MediaCodec 解码到 `SurfaceTexture`，
+   GL 把外置纹理按 `StreamProfile.rect()` 缩放进编码器 `Surface`，再硬件编码。
+   CPU 只搬压缩字节，不再做 YUV→ARGB、不再 Bitmap 复制。尺寸一致时仍走原地直传，逻辑不变。
+2. **读取线程彻底解耦**：投影只在读取线程做「解析 SPS/PPS + 入队（8 格，满了丢到下一个关键帧）」，
+   解码/绘制/编码/发送都在投屏线程按仪表拉帧节奏跑。读取线程不再等解码器，20 fps 天花板消失。
+3. **不再每 500 ms 强塞关键帧**：编码器 I 帧间隔 1 s→2 s，去掉固定 `REQUEST_SYNC_FRAME`，
+   码率不再被无意义 IDR 吃掉（日志里每窗口 2 个关键帧、最大压缩帧 30+ KiB）。
+4. **评分改成真话**：旧评分只看「每帧处理耗时」，20 fps 也永远 100 分。新评分同时看解码 fps
+   与目标 fps、发帧等待、队列丢帧，20 fps 场景会掉到 80 分左右；GPU 链路达标才是 100。
+   顺带把 `lastSendAgeMs` 的 `Long.MAX_VALUE` 收敛成 -1，incident 里不再出现 9223372036854775807。
+5. **诊断补料**：GPU 链路每秒上报解码/编码 fps、发帧等待、丢帧；每 10 秒一行明细；
+   仪表盘快照 `instrument.session.gpu` 里带 `decodedFps / encodedFps / queueDrops / decoderDrops`。
+   新增 `location` 探针（只读系统开关，`appLocationRequests=0`、`carGpsSent=0`），
+   用来下次日志直接回答「有没有重复占用高精定位」。
+
+### 与导航延迟的关系
+
+本应用没有 `LocationManager` 调用，Manifest 里定位权限止于 `maxSdkVersion=32`，
+P2P 用的是 `NEARBY_WIFI_DEVICES`（`neverForLocation`）；CarLife 侧也从不发车机 GPS
+（`MSG_CMD_CAR_GPS=0x18010` 一次都没发过）。导航只能、也确实是手机自己的 GPS。
+上一版把手机 CPU 占满、把 CarLife 发送回压到 20 fps，高德的定位回调与地图刷新一起被拖慢，
+于是表现为「定位晚一分钟」。这条链路的修复要靠上面的 1、2，不靠动定位。
+
+### 验证
+
+- `./gradlew testDebugUnitTest`：全过（含新增的硬按键枚举/滑动/协议对照用例）。
+- `GpuTranscodeE2eTest`（仪器化 BDD）：在设备上用硬件编码器造 1024×576 的 CarLife 码流，
+  伪造 150AURA 走完探测/身份/协商（仪表要 1024×515），断言仪表收到的是能解、且解出
+  **1024×514** 的合法 H.264，并且日志里出现「GPU 转码」而不是回退位图链路。
+- 待实车：看新日志里 `GPU 转码：解码 x / 编码 y FPS` 是否到 30、`dash` 快照 `processCpuTicks`
+  应显著低于 100 %，以及点一下的响应时间。
