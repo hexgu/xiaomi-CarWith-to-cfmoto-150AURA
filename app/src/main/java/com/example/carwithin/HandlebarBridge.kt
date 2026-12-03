@@ -21,9 +21,9 @@ import android.view.KeyEvent
  *       只能观察音量跳变的方向。开启时把音量固定在用户当前档位，读出方向后立即复位。</li>
  *   <li>OK/ENT 是 AVRCP 播放/暂停，◀/▶ 是上一曲/下一曲，由本类注册的 MediaSession 接收。</li>
  * </ul>
- * 识别出单按后，用 Android KeyEvent 码经 CarLife TOUCH 通道的硬按键帧（0x68008）转发给手机端
- * CarWith/Car+，由它执行方向/确认/媒体动作。CarWith 是否响应方向键以实车日志为准；媒体键已在
- * carone 项目的浏览器方控中验证可行。
+ * 识别出单按后，用 CarLife 车机端硬按键枚举（0x68008，keycode 字段）经 TOUCH 通道转发给手机端
+ * CarWith/Car+。1.8.2 起默认用官方枚举（见 [HandlebarMapping]），并在诊断页保留“Android 码”对照；
+ * 另有“触摸滑动”模式，把 ▲/▼ 合成成滑动，用于高德这类纯触摸界面。
  *
  * <p>只在春风车型、CarLife 会话运行时启用；关闭后完全恢复系统音量与媒体键行为。
  * 所有事件都写入 DevLog，供没有实车时按日志确认 150AURA 到底发了什么。
@@ -32,6 +32,8 @@ internal class HandlebarBridge(
     context: Context,
     private val log: (String) -> Unit,
     private val sendKey: (Int) -> Boolean,
+    /** 触摸模式用：把 ▲/▼ 合成成纵向滑动（action, 归一化 x, 归一化 y）。 */
+    private val sendTouch: (Int, Float, Float) -> Unit = { _, _, _ -> },
 ) {
     companion object {
         private const val PREFS = "handlebar"
@@ -39,6 +41,7 @@ internal class HandlebarBridge(
         private const val KEY_MODE = "mode"
         private const val KEY_SWAP = "swap"
         private const val KEY_RESTORE = "restore_volume"
+        private const val KEY_PROTOCOL = "key_protocol"
 
         private const val TAP_WINDOW_MS = 350L
         private const val HOLD_MS = 600L
@@ -51,12 +54,20 @@ internal class HandlebarBridge(
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_MODE, HandlebarMapping.MODE_NAV)
                 ?: HandlebarMapping.MODE_NAV
 
+        fun storedProtocol(context: Context): String =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_PROTOCOL, HandlebarMapping.PROTOCOL_CARLIFE)
+                ?: HandlebarMapping.PROTOCOL_CARLIFE
+
         fun storeEnabled(context: Context, on: Boolean) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ENABLED, on).apply()
         }
 
         fun storeMode(context: Context, mode: String) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_MODE, mode).apply()
+        }
+
+        fun storeProtocol(context: Context, protocol: String) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_PROTOCOL, protocol).apply()
         }
     }
 
@@ -101,6 +112,7 @@ internal class HandlebarBridge(
 
     fun isRunning(): Boolean = running
     fun mode(): String = storedMode(app)
+    fun protocol(): String = storedProtocol(app)
     private fun swap(): Boolean = prefs.getBoolean(KEY_SWAP, false)
 
     fun start() {
@@ -330,14 +342,16 @@ internal class HandlebarBridge(
         if (event.action == KeyEvent.ACTION_DOWN) {
             log("车把媒体键按下 " + name + " (code=" + code + ")" +
                 if (event.repeatCount > 0) " repeat=" + event.repeatCount else "")
-            // 少数车把/蓝牙键盘会直接发方向类按键，原样转发即可
+            // 少数车把/蓝牙键盘会直接发方向类按键：按当前协议翻译后再发，别把 Android 码原样塞进 CarLife 枚举。
             if (isDirectKey(code)) {
-                fireKeyCode(code)
+                val forwarded = if (protocol() == HandlebarMapping.PROTOCOL_ANDROID) code
+                else HandlebarMapping.fromAndroidKeyCode(code) ?: code
+                fireKeyCode(forwarded, name)
                 return
             }
             val held = heldFor(code) ?: return
             if (event.repeatCount > 0) {
-                if (!longFired && HandlebarMapping.keyCode(mode(), held.longG, swap()) != null) {
+                if (!longFired && HandlebarMapping.keyCode(mode(), held.longG, swap(), protocol()) != null) {
                     longFired = true
                     activeHeld = held
                     fire(held.longG)
@@ -393,7 +407,11 @@ internal class HandlebarBridge(
     // ---------------------------------------------------------------- 发送
 
     private fun fire(gesture: HandlebarGesture) {
-        val code = HandlebarMapping.keyCode(mode(), gesture, swap())
+        if (mode() == HandlebarMapping.MODE_SCROLL) {
+            fireScroll(gesture)
+            return
+        }
+        val code = HandlebarMapping.keyCode(mode(), gesture, swap(), protocol())
         if (code == null) {
             log("车把 " + HandlebarMapping.label(gesture) + " 在当前模式未映射，忽略")
             return
@@ -403,8 +421,38 @@ internal class HandlebarBridge(
 
     private fun fireKeyCode(code: Int, label: String? = null) {
         val ok = sendKey(code)
-        log("车把" + (if (label != null) "「" + label + "」" else "") + " → CarLife 硬按键 0x68008 code=" + code +
-            " (" + KeyEvent.keyCodeToString(code) + ") " + (if (ok) "已发送" else "发送失败（CarLife 未就绪）"))
+        val protocol = protocol()
+        log("车把" + (if (label != null) "「" + label + "」" else "") + " → CarLife 硬按键 0x68008 code=0x" +
+            Integer.toHexString(code) + " (" + HandlebarMapping.codeName(code, protocol) + "，" +
+            HandlebarMapping.protocolTitle(protocol) + ") " + (if (ok) "已发送" else "发送失败（CarLife 未就绪）"))
+    }
+
+    /**
+     * 触摸模式：▲/▼ 合成成一次纵向滑动。150AURA 的 ▲/▼ 只经 AVRCP 绝对音量到达手机，
+     * 而 CarWith 投的界面是纯触摸界面（高德、微信等都不吃方向键焦点），滑动是唯一通用的操控方式。
+     */
+    private fun fireScroll(gesture: HandlebarGesture) {
+        val amount = HandlebarMapping.scrollAmount(gesture, swap())
+        if (amount == null) {
+            log("车把 " + HandlebarMapping.label(gesture) + " 在触摸模式未映射，忽略")
+            return
+        }
+        val steps = 6
+        val center = 0.5f
+        val startY = (center - amount / 2f).coerceIn(0.05f, 0.95f)
+        val endY = (center + amount / 2f).coerceIn(0.05f, 0.95f)
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps
+            val y = startY + (endY - startY) * t
+            val action = when (i) {
+                0 -> 0 // ACTION_DOWN
+                steps -> 1 // ACTION_UP
+                else -> 2 // ACTION_MOVE
+            }
+            main.postDelayed({ sendTouch(action, center, y) }, i * 18L)
+        }
+        log("车把「" + HandlebarMapping.label(gesture) + "」→ 触摸滑动 " +
+            String.format(java.util.Locale.US, "y %.2f→%.2f（%d 步）", startY, endY, steps + 1))
     }
 
     private fun logAudioRoute() {
@@ -416,16 +464,50 @@ internal class HandlebarBridge(
     }
 }
 
-/** 车把手势 → Android KeyEvent 码，按三套预设映射；纯函数便于单测。 */
+/**
+ * 车把手势 → CarLife 硬按键码（0x68008 的 keycode 字段）与触摸滑动；纯函数便于单测。
+ *
+ * <p>keycode 用的是百度 CarLife 车机端枚举（carlifeLIB 的 S_TOUCH_CAR_HARD_KEY_CODE：官方示例把
+ * KEYCODE_SEEK_SUB=0x0F / KEYCODE_SEEK_ADD=0x10 当“上一曲/下一曲”发）。1.8.1 及以前直接把
+ * Android KeyEvent 码塞进这个字段（DPAD_UP=19=0x13=MUTE、DPAD_DOWN=20=0x14=OK），语义整体错位，
+ * 这就是「仪表盘按键按了没反应」的直接原因。实车若发现 CarWith 反而只认 Android 码，可在诊断页切回。
+ */
 internal enum class HandlebarGesture { UP, DOWN, OK, UP_LONG, DOWN_LONG, OK_LONG, UP_DOUBLE, DOWN_DOUBLE, OK_DOUBLE }
 
 internal object HandlebarMapping {
     const val MODE_NAV = "nav"
     const val MODE_MEDIA = "media"
     const val MODE_MIX = "mix"
-    val MODES = listOf(MODE_NAV, MODE_MEDIA, MODE_MIX)
+    const val MODE_SCROLL = "scroll"
+    val MODES = listOf(MODE_NAV, MODE_MEDIA, MODE_MIX, MODE_SCROLL)
 
-    // Android KeyEvent 常量（内联，避免单元测试依赖 android.jar）
+    const val PROTOCOL_CARLIFE = "carlife"
+    const val PROTOCOL_ANDROID = "android"
+    val PROTOCOLS = listOf(PROTOCOL_CARLIFE, PROTOCOL_ANDROID)
+
+    // CarLife 车机端硬按键枚举（0x68008 的 keycode 字段）—— 官方 SDK 的取值，不是 Android 码。
+    const val CL_HOME = 0x01
+    const val CL_PHONE_CALL = 0x02
+    const val CL_PHONE_END = 0x03
+    const val CL_SELECTOR_NEXT = 0x06
+    const val CL_SELECTOR_PREVIOUS = 0x07
+    const val CL_SETTING = 0x08
+    const val CL_MEDIA = 0x09
+    const val CL_NAVI = 0x0B
+    const val CL_MODE = 0x0D
+    const val CL_BACK = 0x0E
+    const val CL_SEEK_SUB = 0x0F
+    const val CL_SEEK_ADD = 0x10
+    const val CL_VOLUME_SUB = 0x11
+    const val CL_VOLUME_ADD = 0x12
+    const val CL_MUTE = 0x13
+    const val CL_OK = 0x14
+    const val CL_LEFT = 0x15
+    const val CL_RIGHT = 0x16
+    const val CL_UP = 0x17
+    const val CL_DOWN = 0x18
+
+    // Android KeyEvent 常量（旧协议对照，内联避免单测依赖 android.jar）
     const val KEY_DPAD_UP = 19
     const val KEY_DPAD_DOWN = 20
     const val KEY_DPAD_LEFT = 21
@@ -440,13 +522,9 @@ internal object HandlebarMapping {
 
     fun modeTitle(mode: String): String = when (mode) {
         MODE_MEDIA -> "媒体键（音乐）"
-        MODE_MIX -> "混合（音量键切歌 + 确认播放）"
+        MODE_MIX -> "混合（切歌 + 确认）"
+        MODE_SCROLL -> "触摸滑动（高德等纯触摸界面）"
         else -> "导航键（方向 / 确认）"
-    }
-
-    fun nextMode(mode: String): String {
-        val i = MODES.indexOf(mode)
-        return MODES[(if (i < 0) 0 else i + 1) % MODES.size]
     }
 
     fun label(gesture: HandlebarGesture): String = when (gesture) {
@@ -461,34 +539,131 @@ internal object HandlebarMapping {
         HandlebarGesture.OK_DOUBLE -> "确认双击"
     }
 
-    /** @return Android KeyEvent 码；null 表示该模式下这个手势不动作。 */
-    fun keyCode(mode: String, gesture: HandlebarGesture, swap: Boolean): Int? {
+    fun protocolTitle(protocol: String): String =
+        if (protocol == PROTOCOL_ANDROID) "Android 码" else "CarLife 码"
+
+    fun nextMode(mode: String): String {
+        val i = MODES.indexOf(mode)
+        return MODES[(if (i < 0) 0 else i + 1) % MODES.size]
+    }
+
+    fun nextProtocol(protocol: String): String =
+        if (protocol == PROTOCOL_ANDROID) PROTOCOL_CARLIFE else PROTOCOL_ANDROID
+
+    fun codeName(code: Int, protocol: String): String = when {
+        protocol == PROTOCOL_ANDROID -> "Android " + keyEventName(code)
+        code == CL_HOME -> "HOME"
+        code == CL_BACK -> "BACK"
+        code == CL_OK -> "OK"
+        code == CL_UP -> "MOVE_UP"
+        code == CL_DOWN -> "MOVE_DOWN"
+        code == CL_LEFT -> "MOVE_LEFT"
+        code == CL_RIGHT -> "MOVE_RIGHT"
+        code == CL_SEEK_SUB -> "SEEK_SUB"
+        code == CL_SEEK_ADD -> "SEEK_ADD"
+        code == CL_MEDIA -> "MEDIA"
+        code == CL_SETTING -> "SETTING"
+        code == CL_NAVI -> "NAVI"
+        code == CL_MUTE -> "MUTE"
+        else -> "0x" + Integer.toHexString(code)
+    }
+
+    private fun keyEventName(code: Int): String = when (code) {
+        KEY_DPAD_UP -> "DPAD_UP"
+        KEY_DPAD_DOWN -> "DPAD_DOWN"
+        KEY_DPAD_LEFT -> "DPAD_LEFT"
+        KEY_DPAD_RIGHT -> "DPAD_RIGHT"
+        KEY_DPAD_CENTER -> "DPAD_CENTER"
+        KEY_BACK -> "BACK"
+        KEY_HOME -> "HOME"
+        KEY_MEDIA_PLAY_PAUSE -> "MEDIA_PLAY_PAUSE"
+        KEY_MEDIA_STOP -> "MEDIA_STOP"
+        KEY_MEDIA_NEXT -> "MEDIA_NEXT"
+        KEY_MEDIA_PREVIOUS -> "MEDIA_PREVIOUS"
+        else -> code.toString()
+    }
+
+    /** @return 0x68008 的 keycode；null 表示该模式下这个手势不动作（触摸模式见 [scrollAmount]）。 */
+    fun keyCode(
+        mode: String,
+        gesture: HandlebarGesture,
+        swap: Boolean = false,
+        protocol: String = PROTOCOL_CARLIFE,
+    ): Int? {
         val g = if (swap) swapDirection(gesture) else gesture
+        val carlife = protocol != PROTOCOL_ANDROID
+        val up = if (carlife) CL_UP else KEY_DPAD_UP
+        val down = if (carlife) CL_DOWN else KEY_DPAD_DOWN
+        val left = if (carlife) CL_LEFT else KEY_DPAD_LEFT
+        val right = if (carlife) CL_RIGHT else KEY_DPAD_RIGHT
+        val ok = if (carlife) CL_OK else KEY_DPAD_CENTER
+        val back = if (carlife) CL_BACK else KEY_BACK
+        val home = if (carlife) CL_HOME else KEY_HOME
+        val previous = if (carlife) CL_SEEK_SUB else KEY_MEDIA_PREVIOUS
+        val next = if (carlife) CL_SEEK_ADD else KEY_MEDIA_NEXT
+        // CarLife 枚举没有“播放/暂停”，媒体模式的 OK 发 OK（多数播放器/焦点项上都可作播放确认）。
+        val play = if (carlife) CL_OK else KEY_MEDIA_PLAY_PAUSE
         return when (mode) {
             MODE_MEDIA -> when (g) {
-                HandlebarGesture.UP -> KEY_MEDIA_PREVIOUS
-                HandlebarGesture.DOWN -> KEY_MEDIA_NEXT
-                HandlebarGesture.OK -> KEY_MEDIA_PLAY_PAUSE
-                HandlebarGesture.OK_LONG -> KEY_MEDIA_STOP
+                HandlebarGesture.UP -> previous
+                HandlebarGesture.DOWN -> next
+                HandlebarGesture.OK -> play
+                HandlebarGesture.OK_LONG -> if (carlife) CL_MUTE else KEY_MEDIA_STOP
                 else -> null
             }
             MODE_MIX -> when (g) {
-                HandlebarGesture.UP -> KEY_MEDIA_PREVIOUS
-                HandlebarGesture.DOWN -> KEY_MEDIA_NEXT
-                HandlebarGesture.OK -> KEY_MEDIA_PLAY_PAUSE
-                HandlebarGesture.OK_LONG -> KEY_HOME
+                HandlebarGesture.UP -> previous
+                HandlebarGesture.DOWN -> next
+                HandlebarGesture.OK -> play
+                HandlebarGesture.OK_LONG -> home
                 else -> null
             }
+            MODE_SCROLL -> null
             else -> when (g) {
-                HandlebarGesture.UP -> KEY_DPAD_UP
-                HandlebarGesture.DOWN -> KEY_DPAD_DOWN
-                HandlebarGesture.OK -> KEY_DPAD_CENTER
-                HandlebarGesture.UP_DOUBLE -> KEY_DPAD_LEFT
-                HandlebarGesture.DOWN_DOUBLE -> KEY_DPAD_RIGHT
-                HandlebarGesture.OK_DOUBLE -> KEY_BACK
-                HandlebarGesture.OK_LONG -> KEY_HOME
+                HandlebarGesture.UP -> up
+                HandlebarGesture.DOWN -> down
+                HandlebarGesture.OK -> ok
+                HandlebarGesture.UP_DOUBLE -> left
+                HandlebarGesture.DOWN_DOUBLE -> right
+                HandlebarGesture.OK_DOUBLE -> back
+                HandlebarGesture.OK_LONG -> home
                 else -> null
             }
+        }
+    }
+
+    /** 触摸模式的滑动距离（占屏高比例，正数 = 手指向下移）；null 表示该手势不动作。 */
+    fun scrollAmount(gesture: HandlebarGesture, swap: Boolean = false): Float? {
+        val g = if (swap) swapDirection(gesture) else gesture
+        return when (g) {
+            HandlebarGesture.UP -> 0.30f
+            HandlebarGesture.DOWN -> -0.30f
+            HandlebarGesture.UP_DOUBLE -> 0.60f
+            HandlebarGesture.DOWN_DOUBLE -> -0.60f
+            else -> null
+        }
+    }
+
+    /** 蓝牙键盘/AVRCP 直接送来的 Android 方向键 → CarLife 枚举码。 */
+    fun fromAndroidKeyCode(code: Int): Int? = when (code) {
+        KEY_DPAD_UP -> CL_UP
+        KEY_DPAD_DOWN -> CL_DOWN
+        KEY_DPAD_LEFT -> CL_LEFT
+        KEY_DPAD_RIGHT -> CL_RIGHT
+        KEY_DPAD_CENTER, 66 /* KEYCODE_ENTER */ -> CL_OK
+        KEY_BACK -> CL_BACK
+        KEY_HOME -> CL_HOME
+        82 /* KEYCODE_MENU */, 61 /* KEYCODE_TAB */ -> CL_MODE
+        else -> null
+    }
+
+    /** 诊断页自检按钮用的码：按当前协议给出“下翻 / 下一曲 / 确认”。 */
+    fun testCode(kind: String, protocol: String): Int {
+        val carlife = protocol != PROTOCOL_ANDROID
+        return when (kind) {
+            "next" -> if (carlife) CL_SEEK_ADD else KEY_MEDIA_NEXT
+            "ok" -> if (carlife) CL_OK else KEY_DPAD_CENTER
+            else -> if (carlife) CL_DOWN else KEY_DPAD_DOWN
         }
     }
 

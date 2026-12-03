@@ -721,6 +721,19 @@ public final class CarLifeLink {
                 // 手机端模块状态表（音频/视频等通道开启情况），只读不回应。
                 d("← MD 通道状态 长度=" + body.length + " 内容=" + hex(body));
                 break;
+            case 0x10018:
+                // 手机屏幕亮（MD_SCREEN_ON）：投屏时手机灭屏很常见，单独命名避免刷“未处理消息”。
+                d("← 手机屏幕亮");
+                break;
+            case 0x10019:
+                d("← 手机屏幕灭");
+                break;
+            case 0x1001A:
+                d("← 手机前台/用户在场");
+                break;
+            case 0x1001B:
+                d("← 手机转入后台");
+                break;
             default:
                 d("收到未处理消息 0x"
                         + Integer.toHexString(id) + " body=" + body.length + " 内容=" + hex(body));
@@ -831,9 +844,10 @@ public final class CarLifeLink {
     }
 
     /**
-     * 往手机端发硬按键（0x68008，body protobuf {1:keycode}）。车把按键桥用它把方向/确认/媒体键
-     * 交给手机端 CarWith/Car+ 处理；与触控共用 TOUCH 通道，加密状态一致。
-     * 可从任意线程调用，真正的 socket 写由 carlife-touch 线程执行。
+     * 往手机端发硬按键（0x68008，body protobuf {1:keycode}）。keycode 是 CarLife 车机端枚举
+     * （KEYCODE_HOME=0x01 / OK=0x14 / MOVE_UP=0x17 / SEEK_ADD=0x10 …，见 carlifeLIB 的
+     * CTranRecvPackageProcess.h），不是 Android KeyEvent 码 —— 1.8.1 及以前发的是后者，语义整体错位。
+     * 与触控共用 TOUCH 通道，加密状态一致；可从任意线程调用，真正的 socket 写由 carlife-touch 线程执行。
      */
     public boolean hardKey(int keycode) {
         if (closed || !videoStarted) {

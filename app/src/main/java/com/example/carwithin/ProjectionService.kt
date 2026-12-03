@@ -55,6 +55,7 @@ internal data class ProjectionState(
     val passthroughEnabled: Boolean = true,
     val handlebarEnabled: Boolean = true,
     val handlebarMode: String = HandlebarMapping.MODE_NAV,
+    val handlebarProtocol: String = HandlebarMapping.PROTOCOL_CARLIFE,
 )
 
 class ProjectionService : Service() {
@@ -98,7 +99,12 @@ class ProjectionService : Service() {
         val savedCfmotoAuto = settings.getBoolean("cfmoto_auto_start", false)
         val savedPassthrough = settings.getBoolean("passthrough", true)
         preview.scaleMode = savedScale
-        handlebar = HandlebarBridge(this, { message -> record(message, "Touch") }, { code -> source?.link?.hardKey(code) ?: false })
+        handlebar = HandlebarBridge(
+            this,
+            { message -> record(message, "Touch") },
+            { code -> source?.link?.hardKey(code) ?: false },
+            { action, x, y -> touch(action, x, y) },
+        )
         mutableState.update {
             val activeModel = savedModel ?: it.model
             val reqW = if (activeModel.isCfmoto) activeModel.requestWidth else if (activeModel.isEasyConn) savedCanvas.width else activeModel.requestWidth
@@ -117,6 +123,7 @@ class ProjectionService : Service() {
                 passthroughEnabled = savedPassthrough,
                 handlebarEnabled = HandlebarBridge.isEnabled(this),
                 handlebarMode = HandlebarBridge.storedMode(this),
+                handlebarProtocol = HandlebarBridge.storedProtocol(this),
                 width = reqW,
                 height = reqH)
         }
@@ -237,10 +244,39 @@ class ProjectionService : Service() {
         record("车把映射模式：" + HandlebarMapping.modeTitle(next))
     }
 
-    /** 单独验证 CarLife 硬按键通路：不依赖车把蓝牙，直接给 CarWith 发一个方向键。 */
-    internal fun sendTestHardKey(code: Int = HandlebarMapping.KEY_DPAD_DOWN) {
+    /** 硬按键协议：CarLife 官方枚举（默认）/ Android KeyEvent 码，实车二选一验证。 */
+    internal fun cycleHandlebarProtocol() {
+        val next = HandlebarMapping.nextProtocol(state.value.handlebarProtocol)
+        HandlebarBridge.storeProtocol(this, next)
+        mutableState.update { it.copy(handlebarProtocol = next) }
+        record("车把硬按键协议：" + HandlebarMapping.protocolTitle(next))
+    }
+
+    /** 单独验证 CarLife 硬按键通路：不依赖车把蓝牙，直接给 CarWith 发一个当前协议的码。 */
+    internal fun sendTestHardKey(kind: String = "down") {
+        val protocol = state.value.handlebarProtocol
+        val code = HandlebarMapping.testCode(kind, protocol)
         val ok = source?.link?.hardKey(code) ?: false
-        record("测试硬按键 code=$code " + (if (ok) "已发送，请观察 CarWith 画面是否响应" else "发送失败（CarLife 未连接或未开流）"))
+        record("测试硬按键 0x" + Integer.toHexString(code) + "（" + HandlebarMapping.codeName(code, protocol) + "，" +
+            HandlebarMapping.protocolTitle(protocol) + "）" +
+            (if (ok) "已发送，请观察 CarWith 画面是否响应" else "发送失败（CarLife 未连接或未开流）"))
+    }
+
+    /**
+     * 定位诊断：本应用从不申请、不订阅定位（P2P 只申请 NEARBY_WIFI_DEVICES，且 neverForLocation），
+     * 也从不向手机发车机 GPS（CarLife 0x18010）。导航只能用手机自己的 GPS；这里只读系统开关，
+     * 用来在日志里证明“没有重复占用高精定位”，不作为定位功能使用。
+     */
+    private fun locationProbe(): Map<String, Any?> {
+        val manager = getSystemService(android.location.LocationManager::class.java)
+        fun enabled(provider: String): Boolean =
+            runCatching { manager?.isProviderEnabled(provider) ?: false }.getOrDefault(false)
+        return linkedMapOf(
+            "appLocationRequests" to 0,
+            "gpsEnabled" to enabled(android.location.LocationManager.GPS_PROVIDER),
+            "networkEnabled" to enabled(android.location.LocationManager.NETWORK_PROVIDER),
+            "carGpsSent" to 0,
+        )
     }
 
     /** 全链路 JSONL 导出时附带的实时诊断快照（投屏 + PXC + CarLife + 车把）。 */
@@ -266,7 +302,9 @@ class ProjectionService : Service() {
                     "lastSendAgeMs" to out.lastSendAgeMs())
             } ?: "未投屏"),
             "handlebar" to linkedMapOf<String, Any?>(
-                "enabled" to s.handlebarEnabled, "mode" to s.handlebarMode),
+                "enabled" to s.handlebarEnabled, "mode" to s.handlebarMode,
+                "protocol" to s.handlebarProtocol),
+            "location" to locationProbe(),
             "touch" to linkedMapOf<String, Any?>(
                 "sent" to touchSent, "dropped" to touchDropped, "canvas" to touchCanvas),
         )
@@ -369,6 +407,7 @@ class ProjectionService : Service() {
         val (reqW, reqH) = current.model.requestSize(current.canvasPreset)
         val session = CarLifeSession(reqW, reqH, current.model.requestFps.takeIf { it > 0 } ?: current.fps)
         DevLog.beginSession()
+        DevLog.event("system", "location", locationProbe())
         source = session
         if (current.model.isCfmoto) handlebar?.start()
         autoOutput = withInstrument
@@ -843,6 +882,12 @@ class ProjectionService : Service() {
 
         @Synchronized
         fun enableInstrument(enabled: Boolean) {
+            if (!enabled && passthroughClaimed) {
+                // 投屏停止：把 H.264 交还（否则队列会一直填满再丢弃，白占 CPU 与日志）。
+                passthroughClaimed = false
+                passthroughQueue.clear()
+                passthroughDroppedToKey = false
+            }
             instrumentDecoder?.release()
             val decode = enabled && !passthroughClaimed
             instrumentDecoder = if (decode) H264Decoder(this) else null

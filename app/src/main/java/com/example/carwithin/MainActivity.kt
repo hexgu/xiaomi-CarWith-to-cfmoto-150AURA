@@ -567,23 +567,30 @@ class MainActivity : ComponentActivity() {
                                     Rule()
                                     Setting(Icons.Outlined.PlayArrow, Accent.Tertiary,
                                         "按键映射：" + HandlebarMapping.modeTitle(state.handlebarMode),
-                                        "点击切换：导航键（方向/确认）→ 媒体键（音乐）→ 混合。") {
+                                        "点击切换：导航键（方向/确认）→ 媒体键（音乐）→ 混合 → 触摸滑动（高德等纯触摸界面）。") {
                                         service?.cycleHandlebarMode()
                                     }
                                     Rule()
-                                    Setting(Icons.Outlined.PlayArrow, Accent.Primary, "测试：向 CarWith 发送“下(DOWN)”键",
+                                    Setting(Icons.Outlined.Build, Accent.Secondary,
+                                        "硬按键协议：" + HandlebarMapping.protocolTitle(state.handlebarProtocol),
+                                        "默认 CarLife 官方枚举（0x01 HOME / 0x14 OK / 0x17 上 / 0x18 下 / 0x0F 0x10 切歌）；" +
+                                            "若实车只认 Android KeyEvent 码，点这里切过去对比。") {
+                                        service?.cycleHandlebarProtocol()
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.PlayArrow, Accent.Primary, "测试：向 CarWith 发送“下”键",
                                         "不依赖车把蓝牙，直接验证方向硬按键；点击后看 CarWith 是否响应。") {
-                                        service?.sendTestHardKey(HandlebarMapping.KEY_DPAD_DOWN)
+                                        service?.sendTestHardKey("down")
                                     }
                                     Rule()
                                     Setting(Icons.Outlined.PlayArrow, Accent.Secondary, "测试：向 CarWith 发送“下一曲”媒体键",
-                                        "验证媒体硬按键（0x68008 MEDIA_NEXT=87）；若方向键无反应、这个有反应，说明只能走媒体键。") {
-                                        service?.sendTestHardKey(HandlebarMapping.KEY_MEDIA_NEXT)
+                                        "验证媒体硬按键；若方向键无反应、这个有反应，说明只能走媒体键。") {
+                                        service?.sendTestHardKey("next")
                                     }
                                     Rule()
-                                    Setting(Icons.Outlined.PlayArrow, Accent.Tertiary, "测试：向 CarWith 发送“播放/暂停”键",
-                                        "验证媒体硬按键（0x68008 MEDIA_PLAY_PAUSE=85）。") {
-                                        service?.sendTestHardKey(HandlebarMapping.KEY_MEDIA_PLAY_PAUSE)
+                                    Setting(Icons.Outlined.PlayArrow, Accent.Tertiary, "测试：向 CarWith 发送“确认”键",
+                                        "验证确认/选中硬按键（CarLife 码 0x14 OK）。") {
+                                        service?.sendTestHardKey("ok")
                                     }
                                 }
                                 Group("诊断日志（黑匣子 · 默认全量）") {
