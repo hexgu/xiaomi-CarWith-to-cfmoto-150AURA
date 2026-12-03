@@ -158,4 +158,4 @@ P2P 用的是 `NEARBY_WIFI_DEVICES`（`neverForLocation`）；CarLife 侧也从�
 
 回归用例：`GpuTranscodeE2eTest.givenCarLifePictureWithBrightTop_thenDashboardReceivesUprightPicture`。
 它让 CarLife 码流「顶白底黑」，再解仪表收到的码流，断言上半幅平均亮度显著高于下半幅。
-修复前该用例实测 `顶 0 / 底 227`（正好颠倒），修复后 `顶 227 / 底 0`。
+修复前该用例实测 `顶 0 / 底 227`（正好颠倒），修复后 `顶 226 / 底 0`。
