@@ -2,6 +2,7 @@ package com.example.carwithin
 
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -72,9 +73,9 @@ class GpuTranscodeE2eTest {
             assertTrue("应走 GPU 转码而不是回退 CPU 位图链路：$logs", logs.any { it.contains("GPU 转码") })
             assertTrue("仪表应收到帧，实际 ${fake.received.size}", fake.received.size >= 4)
             val decoded = decodeReceived(fake.received)
-            assertEquals("仪表画布宽应为协商值", 1024, decoded.first)
-            assertEquals("仪表画布高应为协商值（515 取偶成 514）", 514, decoded.second)
-            assertTrue("画面应真的是内容而不是全黑（平均亮度 ${decoded.third}）", decoded.third > 40)
+            assertEquals("仪表画布宽应为协商值", 1024, decoded.width)
+            assertEquals("仪表画布高应为协商值（515 取偶成 514）", 514, decoded.height)
+            assertTrue("画面应真的是内容而不是全黑（平均亮度 ${decoded.luma}）", decoded.luma > 40)
         } finally {
             session.stop()
             worker.join(3000)
@@ -83,8 +84,68 @@ class GpuTranscodeE2eTest {
         failure?.let { throw AssertionError("会话异常", it) }
     }
 
-    /** 用车上的硬件编码器造一段真实 H.264（CarLife 画布尺寸）。 */
-    private fun encodeFrames(width: Int, height: Int, frames: Int): List<ByteArray> {
+    /**
+     * 上下方向：CarLife 的画面顶白底黑，仪表收到的画面必须也顶白底黑。
+     * 这条盯的是 SurfaceTexture 变换矩阵和填充矩形这两处 Y 翻转有没有被叠加两次——叠加两次就是仪表上上下颠倒。
+     */
+    @Test
+    fun givenCarLifePictureWithBrightTop_thenDashboardReceivesUprightPicture() {
+        val carLife = encodeFrames(1024, 576, frames = 12) { canvas, _ ->
+            canvas.drawColor(Color.BLACK)
+            canvas.drawRect(0f, 0f, 1024f, 288f, Paint().apply { color = Color.WHITE })
+        }
+        assertTrue("需要至少一个关键帧", carLife.isNotEmpty())
+        val pulls = 8
+        val fake = FakeDashboard(pulls)
+        fake.start()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val loop = InetAddress.getByName("127.0.0.1") as java.net.Inet4Address
+        val route = P2pController.Route(Target("CFMOTO-UPRIGHT", "02:00:00:00:00:05"), "lo", loop, loop, null)
+        val tap = QueueTap(carLife, 1024, 576)
+        val logs = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var failure: Throwable? = null
+        val session = MirrorSession(
+            context, route, null, false, StreamProfile.cfmoto62(), null,
+            object : MirrorSession.Listener {
+                override fun log(message: String) { logs.add(message) }
+                override fun stats(message: String) { logs.add(message) }
+                override fun finished() {}
+            },
+            "127.0.0.1", false, tap,
+        )
+        val worker = Thread({ runCatching { session.run() }.onFailure { failure = it } }, "gpu-upright")
+        try {
+            worker.start()
+            if (!fake.done.await(40, TimeUnit.SECONDS)) {
+                throw AssertionError(
+                    "仪表应在 40 秒内拉完 $pulls 帧（收到 ${fake.received.size}）；" +
+                        "仪表异常=${fake.error}；日志：\n" + logs.joinToString("\n")
+                )
+            }
+            assertTrue("仪表应收到帧，实际 ${fake.received.size}", fake.received.size >= 4)
+            val decoded = decodeReceived(fake.received)
+            assertEquals(1024 to 514, decoded.width to decoded.height)
+            assertTrue(
+                "画面被上下颠倒了：源顶白底黑，仪表却顶 ${decoded.topLuma} / 底 ${decoded.bottomLuma}",
+                decoded.topLuma > decoded.bottomLuma + 80,
+            )
+        } finally {
+            session.stop()
+            worker.join(3000)
+            fake.close()
+        }
+        failure?.let { throw AssertionError("会话异常", it) }
+    }
+
+    /** 用车上的硬件编码器造一段真实 H.264（CarLife 画布尺寸）；[draw] 决定每一帧画什么。 */
+    private fun encodeFrames(
+        width: Int,
+        height: Int,
+        frames: Int,
+        draw: (Canvas, Int) -> Unit = { canvas, frame ->
+            canvas.drawColor(if (frame % 2 == 0) Color.DKGRAY else Color.GRAY)
+        },
+    ): List<ByteArray> {
         val format = MediaFormat.createVideoFormat("video/avc", width, height)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
         format.setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
@@ -107,15 +168,17 @@ class GpuTranscodeE2eTest {
         try {
             var submitted = 0
             var idle = 0
-            while (submitted < frames && idle < 200) {
-                if (submitted < frames) {
-                    canvas.drawColor(if (submitted % 2 == 0) Color.DKGRAY else Color.GRAY)
+            while (out.size < frames && idle < 400) {
+                if (submitted < frames * 2) {
+                    draw(canvas, submitted)
                     gpu.submit(bitmap, submitted * 33_333L, true)
                     submitted++
                 }
-                var index = encoder.dequeueOutputBuffer(info, 10_000)
-                while (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) index = encoder.dequeueOutputBuffer(info, 10_000)
-                if (index >= 0) {
+                var drained = 0
+                while (true) {
+                    val index = encoder.dequeueOutputBuffer(info, 5_000)
+                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+                    if (index < 0) break
                     if (info.size > 0) {
                         val buffer = encoder.getOutputBuffer(index)
                         if (buffer != null) {
@@ -128,10 +191,9 @@ class GpuTranscodeE2eTest {
                         }
                     }
                     encoder.releaseOutputBuffer(index, false)
-                    idle = 0
-                } else {
-                    idle++
+                    drained++
                 }
+                if (drained == 0) idle++ else idle = 0
             }
         } finally {
             runCatching { gpu.close() }
@@ -145,17 +207,26 @@ class GpuTranscodeE2eTest {
         return if (header != null && out.isNotEmpty()) listOf(Avc.join(header, out[0])) + out.drop(1) else out
     }
 
-    /** 把仪表收到的码流解一遍：读回真实输出尺寸与平均亮度，证明码流合法且画面不是全黑。 */
-    private fun decodeReceived(frames: List<ByteArray>): Triple<Int, Int, Int> {
+    /** 解码结果：真实输出尺寸、整帧亮度，以及上下两半各自的亮度（用来判断画面有没有被上下翻转）。 */
+    private class Decoded(val width: Int, val height: Int, val luma: Int, val topLuma: Int, val bottomLuma: Int)
+
+    /** 把仪表收到的码流解一遍：读回真实输出尺寸、平均亮度与上下两半亮度，证明码流合法且方向正确。 */
+    private fun decodeReceived(frames: List<ByteArray>): Decoded {
         var width = 0
         var height = 0
         var luma = -1
+        var top = -1
+        var bottom = -1
         val decoder = H264Decoder(object : H264Decoder.Listener {
             override fun onDecoderReady(w: Int, h: Int) {}
             override fun onFrameRendered(totalFrames: Long, luminance: Int) { luma = luminance }
             override fun onBitmap(bitmap: Bitmap) {
                 width = bitmap.width
                 height = bitmap.height
+                if (width > 0 && height > 1) {
+                    top = meanLuma(bitmap, 0, height / 2)
+                    bottom = meanLuma(bitmap, height / 2, height)
+                }
             }
             override fun onDecoderError(message: String) { throw AssertionError("解码失败：$message") }
         })
@@ -168,12 +239,32 @@ class GpuTranscodeE2eTest {
         } finally {
             decoder.release()
         }
-        return Triple(width, height, luma)
+        return Decoded(width, height, luma, top, bottom)
+    }
+
+    /** 区间内隔行隔列采样的平均亮度（0–255）。 */
+    private fun meanLuma(bitmap: Bitmap, fromRow: Int, toRow: Int): Int {
+        val row = IntArray(bitmap.width)
+        var sum = 0L
+        var count = 0
+        var y = fromRow
+        while (y < toRow) {
+            bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1)
+            var x = 0
+            while (x < row.size) {
+                val pixel = row[x]
+                sum += ((pixel shr 16 and 0xFF) * 299 + (pixel shr 8 and 0xFF) * 587 + (pixel and 0xFF) * 114) / 1000
+                count++
+                x += 4
+            }
+            y += 8
+        }
+        return if (count == 0) 0 else (sum / count).toInt()
     }
 
     private class QueueTap(frames: List<ByteArray>, private val w: Int, private val h: Int) : MirrorSession.AvcTap {
         private val queue = LinkedBlockingQueue<MirrorSession.AvcTap.Frame>()
-        init { frames.forEachIndexed { i, f -> queue.add(MirrorSession.AvcTap.Frame(f, i == 0)) } }
+        init { frames.forEach { f -> queue.add(MirrorSession.AvcTap.Frame(f, Avc.hasNal(f, 5))) } }
         override fun width() = w
         override fun height() = h
         override fun next(timeoutMs: Long): MirrorSession.AvcTap.Frame? =
