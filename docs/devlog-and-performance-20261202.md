@@ -145,3 +145,17 @@ P2P 用的是 `NEARBY_WIFI_DEVICES`（`neverForLocation`）；CarLife 侧也从�
   **1024×514** 的合法 H.264，并且日志里出现「GPU 转码」而不是回退位图链路。
 - 待实车：看新日志里 `GPU 转码：解码 x / 编码 y FPS` 是否到 30、`dash` 快照 `processCpuTicks`
   应显著低于 100 %，以及点一下的响应时间。
+
+## 1.8.3 修复：仪表画面上下颠倒
+
+1.8.2 的 GPU 转码把 CarLife 的 H.264 解到 `SurfaceTexture` 后，纹理坐标又按「GL 的 y 向上、
+纹理的 y 向下」手动翻了一次。但 `SurfaceTexture.getTransformMatrix()` 返回的矩阵本身已经带了
+解码器画面自上而下的翻转，两处翻转叠加，仪表上就成了上下颠倒（整屏 180° 镜像，不是旋转）。
+
+修法是让纹理坐标与顶点同向（`0,0 / 1,0 / 0,1 / 1,1`），只保留变换矩阵里那一次翻转：
+`GpuVideoPipeline.rebuildLayout()`。填充模式（拉伸/裁切/完整显示）走的仍是 `StreamProfile.rect()`，
+不受影响；直传链路（尺寸一致时逐字节转发）本来就没有二次翻转，不受影响。
+
+回归用例：`GpuTranscodeE2eTest.givenCarLifePictureWithBrightTop_thenDashboardReceivesUprightPicture`。
+它让 CarLife 码流「顶白底黑」，再解仪表收到的码流，断言上半幅平均亮度显著高于下半幅。
+修复前该用例实测 `顶 0 / 底 227`（正好颠倒），修复后 `顶 227 / 底 0`。
