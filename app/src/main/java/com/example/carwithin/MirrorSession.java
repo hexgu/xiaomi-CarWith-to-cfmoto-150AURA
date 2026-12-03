@@ -98,7 +98,16 @@ public final class MirrorSession {
         } catch(Exception e){s.close();throw e;}
     }
     private volatile long lastSendAt;
-    public Object snapshot(){ EasyConnPxcConnection ec=easyConn; return ec==null?null:ec.snapshot(); }
+    /** 尺寸不一致时的 GPU 转码链路；诊断快照与健康探针都会用到。 */
+    private volatile GpuVideoPipeline gpu;
+    public Object snapshot(){
+        EasyConnPxcConnection ec=easyConn;
+        if(ec==null)return null;
+        Map<String,Object> map=new LinkedHashMap<>(ec.snapshot());
+        GpuVideoPipeline pipeline=gpu;
+        if(pipeline!=null)map.put("gpu",pipeline.snapshot());
+        return map;
+    }
     /** 最近一次向仪表发出画面的时间；CFMOTO 直连用 PXC 的计数，其余路径用发送循环时间。 */
     public long lastSendAgeMs(){
         EasyConnPxcConnection ec=easyConn;
@@ -135,13 +144,19 @@ public final class MirrorSession {
                 if(tap!=null && !stopped) {
                     long waitUntil=SystemClock.elapsedRealtime()+4000;
                     while(!stopped && tap.width()<=0 && SystemClock.elapsedRealtime()<waitUntil) LockSupport.parkNanos(20_000_000L);
-                    if(!stopped && tap.width()>0 && tap.width()==activeProfile.width() && tap.height()==activeProfile.height()) {
+                    if(!stopped && tap.width()>0) {
                         tap.claim();
-                        listener.log("高性能直传：CarLife "+tap.width()+"×"+tap.height()+" H.264 直接转发到仪表，跳过解码与重编码");
-                        runPassthrough(ec,tap,activeProfile);
+                        if(tap.width()==activeProfile.width() && tap.height()==activeProfile.height()) {
+                            listener.log("高性能直传：CarLife "+tap.width()+"×"+tap.height()+" H.264 直接转发到仪表，跳过解码与重编码");
+                            runPassthrough(ec,tap,activeProfile);
+                            return;
+                        }
+                        listener.log("GPU 转码："+tap.width()+"×"+tap.height()+" → "+activeProfile.width()+"×"+activeProfile.height()
+                            +"（全部在 GPU 上缩放，不再占用 CPU 做 YUV/位图转换）");
+                        runGpuTranscode(ec,tap,activeProfile);
                         return;
                     }
-                    listener.log("直传尺寸不匹配，回退解码转码："+tap.width()+"×"+tap.height()+" → "+activeProfile.width()+"×"+activeProfile.height());
+                    listener.log("CarLife 画布未上报，回退解码转码："+tap.width()+"×"+tap.height()+" → "+activeProfile.width()+"×"+activeProfile.height());
                 }
             }
             else if(pxc!=null)pxc.start();
@@ -371,6 +386,18 @@ public final class MirrorSession {
             source.close();
             listener.finished();
         }
+    }
+    /** 尺寸对不上仪表时的主路径：H.264 全部在 GPU 上解码、缩放、重编码，CPU 只搬字节。 */
+    private void runGpuTranscode(EasyConnPxcConnection ec, AvcTap tap, StreamProfile activeProfile) throws Exception {
+        GpuVideoPipeline pipeline=new GpuVideoPipeline(activeProfile,tap.width(),tap.height(),ec::sendAvc,
+            new GpuVideoPipeline.Listener() {
+                @Override public void log(String message){listener.log(message);}
+                @Override public void stats(String message){listener.stats(message);}
+                @Override public void score(int value){listener.score(value);}
+            });
+        gpu=pipeline;
+        try { pipeline.run(tap,()->stopped); }
+        finally { pipeline.close(); gpu=null; }
     }
     private void runPassthrough(EasyConnPxcConnection ec, AvcTap tap, StreamProfile activeProfile) throws Exception {
         long began=SystemClock.elapsedRealtime(),nextStats=began+1000,statAt=began,statSent=0;

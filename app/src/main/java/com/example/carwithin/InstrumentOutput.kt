@@ -173,8 +173,8 @@ internal class InstrumentOutput(
         override fun finished() = onFinished()
     }, easyConnTarget, easyConnDiscoverMdns, avcTap)
 
-    /** 仪表侧最近一次真正发出画面的时间，供 3 秒黑屏判定。 */
-    fun lastSendAgeMs(): Long = session.lastSendAgeMs()
+    /** 仪表侧最近一次真正发出画面的时间，供 3 秒黑屏判定；从未发出时为 -1，避免写进日志变成 Long.MAX_VALUE。 */
+    fun lastSendAgeMs(): Long = session.lastSendAgeMs().let { if (it == Long.MAX_VALUE) -1L else it }
 
     /** 全链路 JSONL 用的仪表/PXC 会话快照（只读）。 */
     fun snapshot(): Map<String, Any?> = linkedMapOf(

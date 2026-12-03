@@ -6,7 +6,7 @@ import android.view.Surface;
 import java.nio.*;
 
 /** Sender-thread-only Bitmap upload to the encoder. No CPU RGB-to-YUV conversion. */
-final class GpuEncoderSurface implements AutoCloseable {
+public final class GpuEncoderSurface implements AutoCloseable {
     private final Surface input;
     private final int width,height;
     private EGLDisplay display=EGL14.EGL_NO_DISPLAY;
@@ -15,7 +15,7 @@ final class GpuEncoderSurface implements AutoCloseable {
     private int program,texture,position,uv,sampler;
     private boolean textureReady;
     private final FloatBuffer vertices=ByteBuffer.allocateDirect(16*4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-    GpuEncoderSurface(Surface input,int width,int height) {
+    public GpuEncoderSurface(Surface input,int width,int height) {
         this.input=input;this.width=width;this.height=height;
         try {
             display=EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
@@ -52,7 +52,7 @@ final class GpuEncoderSurface implements AutoCloseable {
             checkGl("setup");
         } catch(RuntimeException e){close();throw e;}
     }
-    void submit(Bitmap bitmap,long ptsUs,boolean changed) {
+    public void submit(Bitmap bitmap,long ptsUs,boolean changed) {
         GLES20.glViewport(0,0,width,height);GLES20.glUseProgram(program);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);GLES20.glBindTexture(GLES20.GL_TEXTURE_2D,texture);
         if(!textureReady){GLUtils.texImage2D(GLES20.GL_TEXTURE_2D,0,bitmap,0);textureReady=true;}
