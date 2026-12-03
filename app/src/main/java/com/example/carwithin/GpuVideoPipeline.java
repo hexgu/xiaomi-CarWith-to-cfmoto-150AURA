@@ -279,7 +279,10 @@ final class GpuVideoPipeline implements AutoCloseable {
         if (!EGL14.eglSwapBuffers(eglDisplay, eglWindow)) throw new IllegalStateException("eglSwapBuffers 失败");
     }
 
-    /** 按填充模式把源画面放到仪表画布上；GL 坐标 y 向上、纹理坐标 y 向下，这里翻转一次。 */
+    /**
+     * 按填充模式把源画面放到仪表画布上。纹理坐标与顶点同向即可：{@link android.graphics.SurfaceTexture#getTransformMatrix}
+     * 返回的矩阵已经包含了解码器画面自上而下的翻转，这里再翻一次就会把仪表画面上下颠倒。
+     */
     private void rebuildLayout() {
         int w = sourceWidth > 0 ? sourceWidth : canvasWidth;
         int h = sourceHeight > 0 ? sourceHeight : canvasHeight;
@@ -291,7 +294,7 @@ final class GpuVideoPipeline implements AutoCloseable {
         positions.clear();
         positions.put(new float[]{left, bottom, right, bottom, left, top, right, top}).position(0);
         uvs.clear();
-        uvs.put(new float[]{0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f}).position(0);
+        uvs.put(new float[]{0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f}).position(0);
         layoutDirty = false;
     }
 
